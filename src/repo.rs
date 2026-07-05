@@ -538,7 +538,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let repo = Repo::init(tmp.path()).unwrap();
         let tree = repo.read_index().unwrap();
-        // same tree, two different messages → two distinct commits (B1)
+        // same tree, two different messages → two distinct commit hashes
         let a = repo.write_commit(&tree, "message one").unwrap();
         let b = repo.write_commit(&tree, "message two").unwrap();
         assert_ne!(a, b);
