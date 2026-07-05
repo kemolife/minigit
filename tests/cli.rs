@@ -174,6 +174,16 @@ fn refignore_excludes_paths_end_to_end() {
 }
 
 #[test]
+fn gc_runs_and_reports() {
+    let tmp = init_repo();
+    minigit(tmp.path())
+        .arg("gc")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed"));
+}
+
+#[test]
 fn runs_from_a_subdirectory() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();

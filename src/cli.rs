@@ -8,6 +8,7 @@ pub enum Command {
     Commit(String),
     Checkout(String),
     Log,
+    Gc,
 }
 
 /// Parse `std::env::args()`-style tokens (arg 0 is the program name).
@@ -24,7 +25,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             _ => Err("usage: checkout <commit-hash>".to_string()),
         },
         Some("log") => Ok(Command::Log),
-        _ => Err("usage: minigit <init|status|commit|checkout|log>".to_string()),
+        Some("gc") => Ok(Command::Gc),
+        _ => Err("usage: minigit <init|status|commit|checkout|log|gc>".to_string()),
     }
 }
 
@@ -44,6 +46,7 @@ mod tests {
         assert_eq!(parse(&args(&["init"])), Ok(Command::Init));
         assert_eq!(parse(&args(&["status"])), Ok(Command::Status));
         assert_eq!(parse(&args(&["log"])), Ok(Command::Log));
+        assert_eq!(parse(&args(&["gc"])), Ok(Command::Gc));
     }
 
     #[test]

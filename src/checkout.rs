@@ -5,6 +5,7 @@ use crate::repo::Repo;
 
 pub fn checkout(dir: &Path, hash: &str) -> Result<String> {
     let repo = Repo::discover(dir)?;
+    let _lock = repo.lock()?; // block concurrent mutators; released on return
 
     if !repo.commit_exists(hash) {
         return Err(Error::CommitNotFound(hash.to_string()));

@@ -5,6 +5,7 @@ use crate::repo::Repo;
 
 pub fn apply(dir: &Path, message: &str) -> Result<()> {
     let repo = Repo::discover(dir)?;
+    let _lock = repo.lock()?; // block concurrent mutators; released on return
     let saved = repo.read_index()?;
     // one walk: hashes and stores every file exactly once
     let working = repo.scan_worktree(true)?;

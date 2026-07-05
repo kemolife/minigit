@@ -165,7 +165,11 @@ mod tests {
         i.insert("run.sh".to_string(), entry("x", true));
         let text = i.serialize();
         assert!(text.starts_with("100755 run.sh:"));
-        let (_, e) = Index::parse(&text).iter().next().map(|(p, e)| (p.clone(), e.clone())).unwrap();
+        let (_, e) = Index::parse(&text)
+            .iter()
+            .next()
+            .map(|(p, e)| (p.clone(), e.clone()))
+            .unwrap();
         assert!(e.executable);
     }
 
@@ -202,7 +206,11 @@ mod tests {
         let working = idx(&[("keep", "v1"), ("change", "v2"), ("new", "v1")]);
         let d = saved.diff(&working);
 
-        let state = |name: &str| d.iter().find(|s| s.path == Path::new(name)).map(|s| &s.state);
+        let state = |name: &str| {
+            d.iter()
+                .find(|s| s.path == Path::new(name))
+                .map(|s| &s.state)
+        };
         assert_eq!(state("new"), Some(&FileState::Added));
         assert_eq!(state("change"), Some(&FileState::Modified));
         assert_eq!(state("gone"), Some(&FileState::Deleted));

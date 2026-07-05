@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use minigit::cli::{Command, parse};
-use minigit::{checkout, commit, init, log, status};
+use minigit::{Repo, checkout, commit, init, log, status};
 
 fn main() {
     if let Err(e) = run() {
@@ -39,6 +39,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Log => {
             let log = log::log(current_dir)?;
             print!("{log}");
+        }
+        Command::Gc => {
+            let removed = Repo::discover(current_dir)?.gc()?;
+            println!("Removed {removed} unreferenced object(s)");
         }
     }
     Ok(())

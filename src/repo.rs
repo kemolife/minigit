@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, IoContext, Result};
 use crate::hash::Hash;
 use crate::index::{Entry, Index};
 
@@ -100,14 +101,22 @@ impl Repo {
     }
 
     pub fn load_object(&self, hash: &Hash) -> Result<Vec<u8>> {
-        Ok(fs::read(self.objects_dir().join(hash.as_str()))?)
+        let path = self.objects_dir().join(hash.as_str());
+        let content = fs::read(&path).at(&path)?;
+        // Integrity: the content must still hash to its own name. A mismatch
+        // means the object was corrupted on disk.
+        if Hash::of(&content) != *hash {
+            return Err(Error::Corrupt(hash.as_str().to_string()));
+        }
+        Ok(content)
     }
 
     // ---- HEAD ----
 
     /// The current commit hash, trimmed. "" if HEAD is missing (pre-first-commit).
     pub fn head(&self) -> Result<String> {
-        Ok(fs::read_to_string(self.head_path())?.trim().to_string())
+        let path = self.head_path();
+        Ok(fs::read_to_string(&path).at(&path)?.trim().to_string())
     }
 
     pub fn set_head(&self, hash: &str) -> Result<()> {
@@ -118,7 +127,16 @@ impl Repo {
     // ---- index ----
 
     pub fn read_index(&self) -> Result<Index> {
-        Ok(Index::parse(&fs::read_to_string(self.index_path())?))
+        let path = self.index_path();
+        Ok(Index::parse(&fs::read_to_string(&path).at(&path)?))
+    }
+
+    // ---- lock ----
+
+    /// Acquire the exclusive repository lock (`.ref/lock`), failing if another
+    /// process holds it. Released when the returned [`Lock`] guard drops.
+    pub fn lock(&self) -> Result<Lock> {
+        Lock::acquire(&self.ref_dir().join("lock"))
     }
 
     pub fn write_index(&self, index: &Index) -> Result<()> {
@@ -149,60 +167,57 @@ impl Repo {
     /// Build an [`Index`] of the working tree. When `store` is true, each file's
     /// content is also written into the object store during the same pass —
     /// so a commit reads and hashes every file exactly once.
+    ///
+    /// Iterative (explicit stack, not recursion) so a deep directory tree can't
+    /// overflow the call stack.
     pub fn scan_worktree(&self, store: bool) -> Result<Index> {
         let ignore = self.load_ignore();
         let mut index = Index::new();
-        let root = self.root.clone();
-        self.walk(&root, &ignore, store, &mut index)?;
-        Ok(index)
-    }
+        let mut stack = vec![self.root.clone()];
 
-    fn walk(
-        &self,
-        current: &Path,
-        ignore: &[String],
-        store: bool,
-        index: &mut Index,
-    ) -> Result<()> {
-        for entry in fs::read_dir(current)? {
-            let entry = entry?;
-            let path = entry.path();
-            let rel = path.strip_prefix(&self.root)?;
-            if is_ignored(rel, ignore) {
-                continue;
-            }
-            // Classify WITHOUT following symlinks: `DirEntry::file_type` is a
-            // no-follow stat. A symlink to a parent would otherwise recurse
-            // forever (stack overflow), and a symlink to a file would be stored
-            // as its target's content. Symlinks are simply not tracked.
-            let file_type = entry.file_type()?;
-            if file_type.is_symlink() {
-                continue;
-            } else if file_type.is_dir() {
-                self.walk(&path, ignore, store, index)?;
-            } else if file_type.is_file() {
-                let content = fs::read(&path)?;
-                let hash = if store {
-                    self.store_object(&content)?
-                } else {
-                    Hash::of(&content)
-                };
-                let key = rel
-                    .to_str()
-                    .ok_or_else(|| Error::Path(format!("non-UTF-8 path unsupported: {}", rel.display())))?;
-                if key.contains('\n') {
-                    return Err(Error::Path(format!("path contains newline, unsupported: {key}")));
+        while let Some(current) = stack.pop() {
+            for entry in fs::read_dir(&current).at(&current)? {
+                let entry = entry?;
+                let path = entry.path();
+                let rel = path.strip_prefix(&self.root)?;
+                if is_ignored(rel, &ignore) {
+                    continue;
                 }
-                index.insert(
-                    key.to_string(),
-                    Entry {
-                        hash,
-                        executable: is_executable(&path)?,
-                    },
-                );
+                // Classify WITHOUT following symlinks: `DirEntry::file_type` is
+                // a no-follow stat. Following a symlink to a parent would loop
+                // forever; a symlink to a file would be stored as its target's
+                // content. Symlinks are simply not tracked.
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() {
+                    continue;
+                } else if file_type.is_dir() {
+                    stack.push(path);
+                } else if file_type.is_file() {
+                    let content = fs::read(&path).at(&path)?;
+                    let hash = if store {
+                        self.store_object(&content)?
+                    } else {
+                        Hash::of(&content)
+                    };
+                    let key = rel.to_str().ok_or_else(|| {
+                        Error::Path(format!("non-UTF-8 path unsupported: {}", rel.display()))
+                    })?;
+                    if key.contains('\n') {
+                        return Err(Error::Path(format!(
+                            "path contains newline, unsupported: {key}"
+                        )));
+                    }
+                    index.insert(
+                        key.to_string(),
+                        Entry {
+                            hash,
+                            executable: is_executable(&path)?,
+                        },
+                    );
+                }
             }
         }
-        Ok(())
+        Ok(index)
     }
 
     // ---- commits ----
@@ -218,13 +233,61 @@ impl Repo {
 
         let commit_dir = self.commits_dir().join(&hash);
         if !commit_dir.exists() {
-            fs::create_dir(&commit_dir)?;
-            write_atomic(&commit_dir.join("tree"), tree_str.as_bytes())?;
-            write_atomic(&commit_dir.join("message"), message.as_bytes())?;
-            write_atomic(&commit_dir.join("parent"), parent.as_bytes())?;
+            // Build in a temp dir, then rename the WHOLE dir into place — so a
+            // crash never leaves a partial commit (e.g. tree but no message).
+            let tmp_dir = self.commits_dir().join(format!("{hash}.tmp"));
+            if tmp_dir.exists() {
+                fs::remove_dir_all(&tmp_dir).at(&tmp_dir)?;
+            }
+            fs::create_dir(&tmp_dir).at(&tmp_dir)?;
+            fs::write(tmp_dir.join("tree"), &tree_str).at(&tmp_dir)?;
+            fs::write(tmp_dir.join("message"), message).at(&tmp_dir)?;
+            fs::write(tmp_dir.join("parent"), &parent).at(&tmp_dir)?;
+            fs::rename(&tmp_dir, &commit_dir).at(&commit_dir)?;
         }
         self.set_head(&hash)?;
         Ok(hash)
+    }
+
+    /// Delete objects unreferenced by the current index or any commit tree.
+    /// Returns how many were removed. Safe to run any time.
+    pub fn gc(&self) -> Result<usize> {
+        let mut referenced: HashSet<String> = HashSet::new();
+        for (_, entry) in self.read_index()?.iter() {
+            referenced.insert(entry.hash.as_str().to_string());
+        }
+        let commits = self.commits_dir();
+        for entry in fs::read_dir(&commits).at(&commits)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(hash) = name.to_str() else { continue };
+            if hash.ends_with(".tmp") {
+                continue; // in-flight commit being written
+            }
+            for (_, e) in self.read_commit(hash)?.tree.iter() {
+                referenced.insert(e.hash.as_str().to_string());
+            }
+        }
+
+        let objects = self.objects_dir();
+        let mut removed = 0;
+        for entry in fs::read_dir(&objects).at(&objects)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(obj) = name.to_str() else { continue };
+            if obj.ends_with(".tmp") {
+                continue;
+            }
+            if !referenced.contains(obj) {
+                let path = entry.path();
+                fs::remove_file(&path).at(&path)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     pub fn read_commit(&self, hash: &str) -> Result<Commit> {
@@ -232,8 +295,10 @@ impl Repo {
         if !commit_dir.exists() {
             return Err(Error::CommitNotFound(hash.to_string()));
         }
-        let tree = Index::parse(&fs::read_to_string(commit_dir.join("tree"))?);
-        let message = fs::read_to_string(commit_dir.join("message"))?;
+        let tree_path = commit_dir.join("tree");
+        let msg_path = commit_dir.join("message");
+        let tree = Index::parse(&fs::read_to_string(&tree_path).at(&tree_path)?);
+        let message = fs::read_to_string(&msg_path).at(&msg_path)?;
         let parent = fs::read_to_string(commit_dir.join("parent"))
             .unwrap_or_default()
             .trim()
@@ -315,16 +380,81 @@ fn set_executable(_path: &Path, _executable: bool) -> Result<()> {
     Ok(())
 }
 
-/// A path is ignored if its full relative form matches a pattern, or any of its
-/// components does (so `target` skips the whole `target/` subtree).
+/// An exclusive on-disk repository lock, held for the life of the guard and
+/// removed on drop. Created with `O_EXCL`, so a second holder fails fast.
+pub struct Lock {
+    path: PathBuf,
+}
+
+impl Lock {
+    fn acquire(path: &Path) -> Result<Lock> {
+        use std::io::ErrorKind;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(_) => Ok(Lock {
+                path: path.to_path_buf(),
+            }),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(Error::Locked),
+            Err(e) => Err(Error::Io(Some(path.to_path_buf()), e)),
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// A path is ignored if it matches any pattern. A pattern with a leading `/` is
+/// anchored to the repo root (matches the full relative path only); otherwise
+/// it matches the full path or any single component (so `target` skips the
+/// whole `target/` subtree). Patterns support `*`/`?` globs.
 fn is_ignored(rel: &Path, patterns: &[String]) -> bool {
     let rel_str = rel.to_string_lossy();
     patterns.iter().any(|p| {
-        rel_str == p.as_str()
-            || rel
-                .components()
-                .any(|c| c.as_os_str().to_string_lossy() == *p)
+        if let Some(anchored) = p.strip_prefix('/') {
+            glob_match(anchored, &rel_str)
+        } else {
+            glob_match(p, &rel_str)
+                || rel
+                    .components()
+                    .any(|c| glob_match(p, &c.as_os_str().to_string_lossy()))
+        }
     })
+}
+
+/// Minimal glob: `*` matches any run of characters (including none), `?` matches
+/// exactly one, everything else is literal. No `**`, no character classes.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    // last '*' seen and where in `text` it began matching, for backtracking
+    let (mut star, mut mark) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Write `bytes` to `path` crash-atomically: fill a sibling temp file, fsync
@@ -476,7 +606,68 @@ mod tests {
         let tree = repo.read_commit(&repo.head().unwrap()).unwrap().tree;
         repo.restore(&tree).unwrap();
 
-        let mode = fs::metadata(dir.join("run.sh")).unwrap().permissions().mode();
+        let mode = fs::metadata(dir.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert!(mode & 0o111 != 0, "executable bit was not restored");
+    }
+
+    #[test]
+    fn glob_and_anchored_ignore_patterns() {
+        assert!(glob_match("*.log", "server.log"));
+        assert!(!glob_match("*.log", "server.txt"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(glob_match("target", "target")); // no wildcard → literal
+        // anchored `/build` matches only at root, not a nested build/
+        assert!(is_ignored(Path::new("build"), &["/build".to_string()]));
+        assert!(!is_ignored(Path::new("src/build"), &["/build".to_string()]));
+        // glob pattern applied to any component
+        assert!(is_ignored(
+            Path::new("src/server.log"),
+            &["*.log".to_string()]
+        ));
+    }
+
+    #[test]
+    fn load_object_rejects_corruption() {
+        let tmp = tempdir().unwrap();
+        let repo = Repo::init(tmp.path()).unwrap();
+        let hash = repo.store_object(b"good").unwrap();
+        // corrupt the object on disk
+        fs::write(
+            tmp.path().join(".ref/objects").join(hash.as_str()),
+            b"tampered",
+        )
+        .unwrap();
+        assert!(matches!(repo.load_object(&hash), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn gc_removes_only_unreferenced_objects() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), "v1").unwrap();
+        let repo = Repo::init(tmp.path()).unwrap();
+        let referenced = repo.read_index().unwrap();
+        let (_, kept) = referenced.iter().next().unwrap();
+        let kept_hash = kept.hash.clone();
+
+        // an orphan object nothing points at
+        let orphan = repo.store_object(b"orphan").unwrap();
+
+        let removed = repo.gc().unwrap();
+        assert_eq!(removed, 1);
+        assert!(repo.load_object(&kept_hash).is_ok()); // referenced survives
+        assert!(repo.load_object(&orphan).is_err()); // orphan gone
+    }
+
+    #[test]
+    fn lock_is_exclusive() {
+        let tmp = tempdir().unwrap();
+        let repo = Repo::init(tmp.path()).unwrap();
+        let held = repo.lock().unwrap();
+        assert!(matches!(repo.lock(), Err(Error::Locked))); // second fails
+        drop(held);
+        assert!(repo.lock().is_ok()); // released → acquirable again
     }
 }

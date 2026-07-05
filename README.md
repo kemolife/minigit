@@ -32,7 +32,9 @@ Built as a learning project to understand how Git works internally.
 
 **Deterministic snapshots.** The index is stored sorted by path, so an identical working tree always serializes — and therefore hashes — identically, regardless of the order the filesystem happens to return entries.
 
-**Ignoring paths.** An optional `.refignore` file in the repo root lists paths to skip while scanning (one pattern per line, `#` for comments). A pattern matches a whole relative path or any single path component, so `target` skips the entire `target/` subtree. `.ref` is always ignored.
+**Ignoring paths.** An optional `.refignore` file in the repo root lists paths to skip while scanning (one pattern per line, `#` for comments). A pattern matches a whole relative path or any single path component, so `target` skips the entire `target/` subtree. Patterns support `*`/`?` globs (`*.log`), and a leading `/` anchors to the repo root (`/build` skips only the top-level `build/`, not nested ones). `.ref` is always ignored.
+
+**Durability & safety.** Writes to repository state (index, HEAD, commits) are crash-atomic — written to a temp file and `rename`d into place, so a crash never leaves a half-written file; commits are staged in a temp directory and the whole directory is renamed in. Mutating commands (`commit`, `checkout`) take an exclusive `.ref/lock` so two processes can't corrupt the repo by running at once. Reading an object verifies its content still hashes to its name, catching on-disk corruption.
 
 **Time travel.** `checkout` reads a commit's `tree`, wipes the working directory (except `.ref`), and restores every file from `objects/` by hash — recreating nested directories as needed.
 
@@ -45,6 +47,7 @@ Built as a learning project to understand how Git works internally.
 | `minigit commit -m "message"` | Snapshot current state as a new commit |
 | `minigit checkout <commit-hash>` | Restore the working directory to a given commit |
 | `minigit log` | Show commit history, newest first |
+| `minigit gc` | Delete stored objects no longer referenced by the index or any commit |
 
 ## Usage
 
