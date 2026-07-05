@@ -1,71 +1,31 @@
-use std::{fs, path::Path};
+use std::path::Path;
 
-pub fn checkout(dir: &Path, hash: &str) -> Result<String, String> {
-    let ref_dir = dir.join(".ref");
-    if !ref_dir.exists() {
-        return Err("Initialize first".to_string());
+use crate::error::{Error, Result};
+use crate::repo::Repo;
+
+pub fn checkout(dir: &Path, hash: &str) -> Result<String> {
+    let repo = Repo::discover(dir)?;
+
+    if !repo.commit_exists(hash) {
+        return Err(Error::CommitNotFound(hash.to_string()));
+    }
+    if repo.head()? == hash {
+        return Err(Error::AlreadyOnCommit(hash.to_string()));
     }
 
-    let commits_dir = ref_dir.join("commits");
-    if !commits_dir.join(hash).exists() {
-        return Err(format!("Commit {hash} not found"));
-    }
-
-    let head_content = fs::read_to_string(ref_dir.join("HEAD")).map_err(|e| e.to_string())?;
-    if head_content.trim() == hash {
-        return Err(format!("Already on commit {hash}"));
-    }
-
-    let tree = fs::read_to_string(commits_dir.join(hash).join("tree"))
-        .map_err(|e| e.to_string())?;
-
-    // wipe working tree (keep .ref), then restore snapshot
-    clean_working_dir(dir, &ref_dir)?;
-
-    for line in tree.lines() {
-        if line.is_empty() {
-            continue;
-        }
-
-        let (name, obj_hash) = line.split_once(":").unwrap();
-        let content = fs::read(ref_dir.join("objects").join(obj_hash))
-            .map_err(|e| e.to_string())?;
-
-        // recreate parent dirs for nested files (e.g. src/main.rs)
-        let target = dir.join(name);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(target, content).map_err(|e| e.to_string())?;
-    }
-
-    fs::write(ref_dir.join("index"), &tree).map_err(|e| e.to_string())?;
-    fs::write(ref_dir.join("HEAD"), hash).map_err(|e| e.to_string())?;
+    let commit = repo.read_commit(hash)?;
+    repo.restore(&commit.tree)?;
+    repo.set_head(hash)?;
 
     Ok(hash.to_string())
-}
-
-// remove every top-level entry except .ref; remove_dir_all handles nested subtrees
-fn clean_working_dir(dir: &Path, ref_dir: &Path) -> Result<(), String> {
-    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path == *ref_dir {
-            continue;
-        }
-        if path.is_dir() {
-            fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
-        } else {
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::init::init;
     use crate::commit::apply;
+    use crate::init::init;
+    use std::fs;
     use tempfile::tempdir;
 
     fn head(dir: &Path) -> String {
@@ -133,9 +93,7 @@ mod tests {
         apply(tmp.path(), "second").unwrap();
 
         checkout(tmp.path(), &first).unwrap();
-        // HEAD moved back
         assert_eq!(head(tmp.path()), first);
-        // index matches restored tree — status clean
         assert!(crate::status::status(tmp.path()).unwrap().is_empty());
     }
 
@@ -166,7 +124,6 @@ mod tests {
         apply(tmp.path(), "second").unwrap();
 
         checkout(tmp.path(), &first).unwrap();
-        // nested dir + file recreated with old content
         let restored = fs::read_to_string(tmp.path().join("src/main.rs")).unwrap();
         assert_eq!(restored, "v1");
     }

@@ -10,7 +10,7 @@ Built as a learning project to understand how Git works internally.
 
 ```
 .ref/
-├── index                 # current snapshot: "path:hash" per line
+├── index                 # current snapshot: "<mode> path:hash" per line
 ├── HEAD                  # hash of the commit you're currently on
 ├── objects/              # file contents, named by their SHA-256 hash
 │   ├── 2cf24dba...       # content of some file
@@ -24,9 +24,15 @@ Built as a learning project to understand how Git works internally.
 
 **Content addressing.** Every file's content is hashed with SHA-256. The hash becomes the filename under `objects/`. Two files with identical content share one object — deduplication for free.
 
-**The index** maps each file's path (relative to the repo root, e.g. `src/main.rs`) to its content hash. `status` compares the working directory against this index to detect changes.
+**The index** maps each file's path (relative to the repo root, e.g. `src/main.rs`) to its content hash, prefixed with a git-style mode (`100644`, or `100755` for executables — only the executable bit is tracked). `status` compares the working directory against this index to detect changes, in content **or** executable bit.
 
-**Commit history** is a linked list. Each commit stores its `parent` — the commit that came before it. `HEAD` points at the newest commit. Walking `parent` pointers backward from `HEAD` reconstructs the full history, newest first.
+**Finding the repo.** Commands walk *up* from the current directory to locate the `.ref` root, so `status`/`commit`/`log`/`checkout` work from any subdirectory — just like git finding `.git`. Only `init` acts on the current directory.
+
+**Commit history** is a linked list. Each commit stores its `parent` — the commit that came before it. `HEAD` points at the newest commit. Walking `parent` pointers backward from `HEAD` reconstructs the full history, newest first. A commit's hash is derived from its **tree + parent + message**, so two commits that share a tree (e.g. reverting a file to earlier content) still get distinct identities.
+
+**Deterministic snapshots.** The index is stored sorted by path, so an identical working tree always serializes — and therefore hashes — identically, regardless of the order the filesystem happens to return entries.
+
+**Ignoring paths.** An optional `.refignore` file in the repo root lists paths to skip while scanning (one pattern per line, `#` for comments). A pattern matches a whole relative path or any single path component, so `target` skips the entire `target/` subtree. `.ref` is always ignored.
 
 **Time travel.** `checkout` reads a commit's `tree`, wipes the working directory (except `.ref`), and restores every file from `objects/` by hash — recreating nested directories as needed.
 
@@ -57,19 +63,35 @@ minigit checkout <hash-from-log>
 
 ## Architecture
 
-The code separates **commands** (user-facing verbs) from the shared **core**:
+The crate is **both a library and a binary**. `src/lib.rs` is the reusable core; `src/main.rs` is a thin CLI shim over it. The library separates the **core** (data model + storage) from the **commands** (user-facing verbs).
 
-| Module | Responsibility |
-|--------|----------------|
-| `main.rs` | Parse arguments, route to commands |
-| `repo.rs` | Core: recursive file scanning, object storage, commit writing (shared by all commands) |
-| `init.rs` | `init` command |
-| `status.rs` | `status` command + change detection |
-| `commit.rs` | `commit` command |
-| `checkout.rs` | `checkout` command + working-directory restore |
-| `log.rs` | `log` command + history walk |
+| Module | Kind | Responsibility |
+|--------|------|----------------|
+| `lib.rs` | — | Crate root: module tree + re-exports (`minigit::Repo`, `Index`, `Hash`, `Error`) |
+| `main.rs` | binary | Route a parsed command to the library, print output, set the exit code |
+| `cli.rs` | core | Argument parsing (pure, no I/O) |
+| `error.rs` | core | `Error` enum + `Result` alias; `?`-friendly conversions |
+| `hash.rs` | core | `Hash` newtype — the one place SHA-256 is computed |
+| `index.rs` | core | `Index` snapshot type: `path:hash` format, parse/serialize, diff |
+| `repo.rs` | core | `Repo`: `.ref` layout, object store, worktree walk, commit read/write, restore |
+| `init.rs` | command | `init` |
+| `status.rs` | command | `status` — diff working tree against the index |
+| `commit.rs` | command | `commit` |
+| `checkout.rs` | command | `checkout` |
+| `log.rs` | command | `log` — history walk |
 
-Dependencies flow one way: commands depend on the core, never on each other.
+Dependencies flow one way: commands depend on `Repo`, `Repo` depends on `Index`/`Hash`/`error`. Commands never depend on each other.
+
+### As a library
+
+```rust
+use minigit::Repo;
+
+let repo = Repo::init(dir)?;
+let working = repo.scan_worktree(true)?;   // hash + store every file
+repo.write_index(&working)?;
+let hash = repo.write_commit(&working, "snapshot")?;
+```
 
 ## Testing
 
@@ -79,7 +101,13 @@ Developed test-first. Run the full suite:
 cargo test
 ```
 
-Tests cover each command in isolation, plus nested-directory handling, using temporary directories so nothing touches your real filesystem.
+Four layers of tests, all using temporary directories so nothing touches your real filesystem:
+
+- **Unit tests** (in each module) — each command and core type in isolation, plus nested-directory handling.
+- **`cli` parse tests** — the argument grammar, no process spawn.
+- **`tests/api.rs`** — the public library API driven the way an external crate would (`minigit::Repo`).
+- **`tests/cli.rs`** — the compiled binary end-to-end: stdout, stderr, and exit codes.
+- **Doc-tests** — the example in the crate docs is compiled and run.
 
 ## Limitations
 
@@ -89,6 +117,8 @@ This is a teaching toy, not a Git replacement:
 - **Checkout is destructive** — it discards uncommitted files without warning (real Git refuses).
 - **No staging area** — `commit` snapshots the entire working directory at once.
 - **Flat commit references** — you check out by full hash; there are no tags or short hashes.
+- **UTF-8 paths only** — filenames with non-UTF-8 bytes or newlines are rejected (the text index format can't represent them), rather than silently corrupted.
+- **Symlinks are not tracked** — they're skipped while scanning (so cyclic links can't cause infinite recursion), rather than recorded as git records them.
 
 ## Why "minigit"
 

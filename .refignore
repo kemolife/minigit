@@ -1,0 +1,6 @@
+# Paths minigit skips while scanning the working tree.
+# One pattern per line. A pattern matches a whole relative path or any single
+# path component, so `target` skips the entire target/ subtree. `.ref` is
+# always ignored implicitly.
+target
+.git

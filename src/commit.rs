@@ -1,19 +1,20 @@
 use std::path::Path;
-use crate::{repo, status};
 
-pub fn apply(dir: &Path, message: &str) -> Result<(), String> {
-    let ref_dir = dir.join(".ref");
-    if !ref_dir.is_dir() {
-        return Err("Not initialized".to_string());
+use crate::error::{Error, Result};
+use crate::repo::Repo;
+
+pub fn apply(dir: &Path, message: &str) -> Result<()> {
+    let repo = Repo::discover(dir)?;
+    let saved = repo.read_index()?;
+    // one walk: hashes and stores every file exactly once
+    let working = repo.scan_worktree(true)?;
+
+    if saved.diff(&working).is_empty() {
+        return Err(Error::NothingToCommit);
     }
 
-    if status::status(dir)?.is_empty() {
-        return Err("Nothing to commit".to_string());
-    }
-
-    let index = repo::build_index_recursive(dir)?;
-    repo::write_commit(&ref_dir, &index, message)?;
-
+    repo.write_index(&working)?;
+    repo.write_commit(&working, message)?;
     Ok(())
 }
 
@@ -21,6 +22,7 @@ pub fn apply(dir: &Path, message: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::init::init;
+    use crate::status;
     use std::fs;
     use tempfile::tempdir;
 
@@ -49,7 +51,6 @@ mod tests {
         init(tmp.path()).unwrap();
         fs::write(tmp.path().join("file.txt"), "changed").unwrap();
         apply(tmp.path(), "msg").unwrap();
-        // index now reflects "changed" — status sees no diff
         assert!(status::status(tmp.path()).unwrap().is_empty());
     }
 
@@ -85,10 +86,37 @@ mod tests {
         init(tmp.path()).unwrap();
         fs::write(tmp.path().join("file.txt"), "changed").unwrap();
         apply(tmp.path(), "msg").unwrap();
-        // new content's hash must appear as an object
         let index = fs::read_to_string(tmp.path().join(".ref/index")).unwrap();
-        let hash = index.lines().find_map(|l| l.strip_prefix("file.txt:")).unwrap();
+        // line format is `<mode> <path>:<hash>` — hash is the last colon field
+        let hash = index
+            .lines()
+            .find(|l| l.contains(" file.txt:"))
+            .and_then(|l| l.rsplit_once(':'))
+            .map(|(_, h)| h)
+            .unwrap();
         let object = fs::read_to_string(tmp.path().join(".ref/objects").join(hash)).unwrap();
         assert_eq!(object, "changed");
+    }
+
+    #[test]
+    fn same_content_different_message_makes_distinct_commits() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("file.txt"), "v1").unwrap();
+        init(tmp.path()).unwrap();
+
+        fs::write(tmp.path().join("file.txt"), "v2").unwrap();
+        apply(tmp.path(), "second").unwrap();
+        let after_second = read_head(tmp.path());
+
+        // revert content to v1 (same tree as init) but commit with a new message
+        fs::write(tmp.path().join("file.txt"), "v1").unwrap();
+        apply(tmp.path(), "back to v1").unwrap();
+        let after_revert = read_head(tmp.path());
+
+        // must not collide with the init commit despite identical tree
+        assert_ne!(after_second, after_revert);
+        let commit_dir = tmp.path().join(".ref/commits").join(&after_revert);
+        let msg = fs::read_to_string(commit_dir.join("message")).unwrap();
+        assert_eq!(msg, "back to v1");
     }
 }

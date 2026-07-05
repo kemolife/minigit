@@ -1,37 +1,29 @@
-use std::{path::Path, fs};
+use std::path::Path;
 
+use crate::error::Result;
+use crate::repo::Repo;
 
-pub fn log(dir: &Path) -> Result<String, String> {
-    let ref_dir = dir.join(".ref");
-    if !ref_dir.exists() {
-        return Err("Initialize first".to_string())
-    }
-    let mut log = String::new();
-    let mut commit = fs::read_to_string(ref_dir.join("HEAD"))
-        .map_err(|e| e.to_string())?
-        .trim()
-        .to_string();
-    let commits_dir = ref_dir.join("commits");
-    while !commit.is_empty() {
-        let commit_dir = commits_dir.join(&commit);
-        let message = fs::read_to_string(commit_dir.join("message"))
-            .map_err(|e| e.to_string())?;
-        log.push_str(&format!("{} {}\n", commit, message));
+pub fn log(dir: &Path) -> Result<String> {
+    let repo = Repo::discover(dir)?;
+    let mut out = String::new();
+    let mut hash = repo.head()?;
 
-        commit = fs::read_to_string(commit_dir.join("parent"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+    // walk parent pointers back from HEAD, newest first
+    while !hash.is_empty() {
+        let commit = repo.read_commit(&hash)?;
+        out.push_str(&format!("{} {}\n", hash, commit.message));
+        hash = commit.parent;
     }
 
-    Ok(log)
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::init::init;
     use crate::commit::apply;
+    use crate::init::init;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
@@ -59,11 +51,9 @@ mod tests {
         apply(tmp.path(), "third").unwrap();
 
         let out = log(tmp.path()).unwrap();
-        // all three present
         assert!(out.contains("init commit"));
         assert!(out.contains("second"));
         assert!(out.contains("third"));
-        // newest first: third before second before first
         let third = out.find("third").unwrap();
         let second = out.find("second").unwrap();
         let first = out.find("init commit").unwrap();

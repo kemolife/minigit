@@ -1,22 +1,10 @@
-use std::fs;
 use std::path::Path;
-use crate::repo;
 
-pub fn init(dir: &Path) -> Result<(), String> {
-    let ref_dir = dir.join(".ref");
-    if ref_dir.exists() {
-        return Err("already initialized".to_string());
-    }
+use crate::error::Result;
+use crate::repo::Repo;
 
-    fs::create_dir(&ref_dir).map_err(|e| e.to_string())?;
-    fs::create_dir(&ref_dir.join("objects")).map_err(|e| e.to_string())?;
-    fs::create_dir(&ref_dir.join("commits")).map_err(|e| e.to_string())?;
-
-    //write index
-    let index = repo::build_index_recursive(dir)?;
-    //create first commit
-    repo::write_commit(&ref_dir, &index, "init commit")?;
-    
+pub fn init(dir: &Path) -> Result<()> {
+    Repo::init(dir)?;
     Ok(())
 }
 
@@ -71,7 +59,8 @@ mod tests {
         fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
         init(tmp.path()).unwrap();
         let head = fs::read_to_string(tmp.path().join(".ref/HEAD")).unwrap();
-        let tree = fs::read_to_string(tmp.path().join(".ref/commits").join(&head).join("tree")).unwrap();
+        let tree =
+            fs::read_to_string(tmp.path().join(".ref/commits").join(&head).join("tree")).unwrap();
         let index = fs::read_to_string(tmp.path().join(".ref/index")).unwrap();
         assert_eq!(tree, index);
     }
@@ -82,9 +71,12 @@ mod tests {
         fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
         init(tmp.path()).unwrap();
         let index = fs::read_to_string(tmp.path().join(".ref/index")).unwrap();
+        // line format is `<mode> <path>:<hash>` — hash is the last colon field
         let hash = index
             .lines()
-            .find_map(|l| l.strip_prefix("hello.txt:"))
+            .find(|l| l.contains(" hello.txt:"))
+            .and_then(|l| l.rsplit_once(':'))
+            .map(|(_, h)| h)
             .unwrap();
         let object = fs::read_to_string(tmp.path().join(".ref/objects").join(hash)).unwrap();
         assert_eq!(object, "hello");
@@ -96,7 +88,7 @@ mod tests {
         fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
         init(tmp.path()).unwrap();
         let index = fs::read_to_string(tmp.path().join(".ref/index")).unwrap();
-        assert!(index.lines().any(|l| l.starts_with("hello.txt:")));
+        assert!(index.lines().any(|l| l.contains(" hello.txt:")));
     }
 
     #[test]
